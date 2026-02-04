@@ -266,6 +266,13 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass 
+
+        # Migração para tipo de vaga
+        try:
+            c.execute("ALTER TABLE jobs ADD COLUMN job_type TEXT DEFAULT 'Emprego'")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass 
                     
         # Tabela Admin
         c.execute('''CREATE TABLE IF NOT EXISTS admins (
