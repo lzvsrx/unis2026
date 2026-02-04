@@ -2,7 +2,7 @@ import streamlit as st
 import sqlite3
 import hashlib
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, date
 import io
 from PIL import Image
 import re
@@ -13,6 +13,9 @@ from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
+
+import plotly.express as px
+import random
 
 # -----------------------------------------------------------------------------
 # 2. UTILS & ACCESSIBILITY
@@ -184,8 +187,16 @@ def init_db():
                         course TEXT,
                         period TEXT,
                         city TEXT,
-                        photo BLOB
+                        photo BLOB,
+                        disability TEXT
                     )''')
+        
+        # Migração para adicionar coluna disability se não existir (para bancos existentes)
+        try:
+            c.execute("ALTER TABLE students ADD COLUMN disability TEXT")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass # Coluna já existe
         
         # Tabela Empresas
         c.execute('''CREATE TABLE IF NOT EXISTS companies (
@@ -222,9 +233,39 @@ def init_db():
                         job_id INTEGER,
                         resume BLOB,
                         status TEXT,
+                        start_date TEXT,
+                        end_date TEXT,
+                        feedback_comment TEXT,
+                        student_effort TEXT,
+                        performance_score INTEGER,
                         FOREIGN KEY(student_id) REFERENCES students(id),
                         FOREIGN KEY(job_id) REFERENCES jobs(id)
                     )''')
+        
+        # Migração para adicionar colunas de data se não existirem
+        try:
+            c.execute("ALTER TABLE applications ADD COLUMN start_date TEXT")
+            c.execute("ALTER TABLE applications ADD COLUMN end_date TEXT")
+            c.execute("ALTER TABLE applications ADD COLUMN feedback_comment TEXT")
+            c.execute("ALTER TABLE applications ADD COLUMN student_effort TEXT")
+            c.execute("ALTER TABLE applications ADD COLUMN performance_score INTEGER")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass # Colunas já existem
+
+        # Migração para descrição de empresas
+        try:
+            c.execute("ALTER TABLE companies ADD COLUMN description TEXT")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass 
+
+        # Migração para descrição de vagas
+        try:
+            c.execute("ALTER TABLE jobs ADD COLUMN description TEXT")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass 
                     
         # Tabela Admin
         c.execute('''CREATE TABLE IF NOT EXISTS admins (
@@ -264,6 +305,49 @@ def is_valid_email(email):
     pattern = r'^[\w\.-]+@[\w\.-]+\.\w+$'
     return re.match(pattern, email) is not None
 
+def validate_cpf(cpf):
+    """Valida CPF (algoritmo oficial)."""
+    cpf = re.sub(r'\D', '', str(cpf))
+    if len(cpf) != 11 or cpf == cpf[0] * 11:
+        return False
+        
+    def calc_digit(digits):
+        s = sum(int(d) * w for d, w in zip(digits, range(len(digits) + 1, 1, -1)))
+        r = (s * 10) % 11
+        return 0 if r == 10 else r
+
+    if calc_digit(cpf[:9]) != int(cpf[9]):
+        return False
+    if calc_digit(cpf[:10]) != int(cpf[10]):
+        return False
+    return True
+
+def validate_cnpj(cnpj):
+    """Valida CNPJ (algoritmo oficial)."""
+    cnpj = re.sub(r'\D', '', str(cnpj))
+    if len(cnpj) != 14 or cnpj == cnpj[0] * 14:
+        return False
+        
+    def calc_digit(digits, weights):
+        s = sum(int(d) * w for d, w in zip(digits, weights))
+        r = s % 11
+        return 0 if r < 2 else 11 - r
+
+    w1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    w2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+
+    if calc_digit(cnpj[:12], w1) != int(cnpj[12]):
+        return False
+    if calc_digit(cnpj[:13], w2) != int(cnpj[13]):
+        return False
+    return True
+
+def validate_password_strength(password):
+    """Verifica se a senha é forte o suficiente."""
+    if len(password) < 6:
+        return False, "A senha deve ter pelo menos 6 caracteres."
+    return True, ""
+
 def safe_image_display(image_data, caption="", width=200):
     """Tenta exibir uma imagem de forma segura, evitando crashes."""
     if image_data:
@@ -302,13 +386,13 @@ def login_user(email, password, table, email_col='email'):
     finally:
         conn.close()
 
-def add_student(name, ra, cpf, email, password, course, period, city, photo):
+def add_student(name, ra, cpf, email, password, course, period, city, photo, disability):
     conn = get_db_connection()
     if not conn: return False
     try:
         c = conn.cursor()
-        c.execute('INSERT INTO students (name, ra, cpf, email, password, course, period, city, photo) VALUES (?,?,?,?,?,?,?,?,?)',
-                  (name, ra, cpf, email, make_hashes(password), course, period, city, photo))
+        c.execute('INSERT INTO students (name, ra, cpf, email, password, course, period, city, photo, disability) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                  (name, ra, cpf, email, make_hashes(password), course, period, city, photo, disability))
         conn.commit()
         return True
     except sqlite3.IntegrityError:
@@ -430,7 +514,8 @@ def get_applications(company_id=None):
     try:
         query = """
             SELECT a.id as 'ID Candidatura', s.name as 'Aluno', s.email as 'Email Aluno', 
-                   j.work_area as 'Vaga', j.company_name as 'Empresa', a.status as 'Status', a.resume
+                   j.work_area as 'Vaga', j.company_name as 'Empresa', a.status as 'Status', a.resume,
+                   a.start_date, a.end_date, a.feedback_comment, a.student_effort, a.performance_score
             FROM applications a
             JOIN students s ON a.student_id = s.id
             JOIN jobs j ON a.job_id = j.id
@@ -443,6 +528,147 @@ def get_applications(company_id=None):
     except Exception as e:
         st.error(f"Erro ao buscar candidaturas: {e}")
         return pd.DataFrame()
+    finally:
+        conn.close()
+
+def update_application_status(app_id, status, start_date=None, end_date=None, feedback_comment=None, student_effort=None, performance_score=None):
+    conn = get_db_connection()
+    if not conn: return False
+    try:
+        c = conn.cursor()
+        query = "UPDATE applications SET status = ?"
+        params = [status]
+        
+        if start_date:
+            query += ", start_date = ?"
+            params.append(start_date)
+            
+        if end_date:
+            query += ", end_date = ?"
+            params.append(end_date)
+            
+        if feedback_comment is not None:
+            query += ", feedback_comment = ?"
+            params.append(feedback_comment)
+            
+        if student_effort is not None:
+            query += ", student_effort = ?"
+            params.append(student_effort)
+            
+        if performance_score is not None:
+            query += ", performance_score = ?"
+            params.append(performance_score)
+            
+        query += " WHERE id = ?"
+        params.append(app_id)
+        
+        c.execute(query, tuple(params))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        st.error(f"Erro ao atualizar candidatura: {e}")
+        return False
+    finally:
+        conn.close()
+
+def update_student_profile(student_id, email, course, period, city, photo_blob=None, disability=None):
+    conn = get_db_connection()
+    if not conn: return False
+    try:
+        c = conn.cursor()
+        query = "UPDATE students SET email=?, course=?, period=?, city=?, disability=?"
+        params = [email, course, period, city, disability]
+        
+        if photo_blob:
+            query += ", photo=?"
+            params.append(photo_blob)
+            
+        query += " WHERE id=?"
+        params.append(student_id)
+        
+        c.execute(query, tuple(params))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        st.error(f"Erro ao atualizar perfil: {e}")
+        return False
+    finally:
+        conn.close()
+
+def update_company_profile(company_id, email, address, phone, description, photo_blob=None):
+    conn = get_db_connection()
+    if not conn: return False
+    try:
+        c = conn.cursor()
+        query = "UPDATE companies SET email=?, address=?, phone=?, description=?"
+        params = [email, address, phone, description]
+        
+        if photo_blob:
+            query += ", photo=?"
+            params.append(photo_blob)
+            
+        query += " WHERE id=?"
+        params.append(company_id)
+        
+        c.execute(query, tuple(params))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        st.error(f"Erro ao atualizar perfil: {e}")
+        return False
+    finally:
+        conn.close()
+
+def update_job(job_id, work_area, salary, address, duration, contact_phone, website_link, job_type, description):
+    conn = get_db_connection()
+    if not conn: return False
+    try:
+        c = conn.cursor()
+        c.execute("""
+            UPDATE jobs 
+            SET work_area=?, salary=?, address=?, duration=?, contact_phone=?, website_link=?, job_type=?, description=?
+            WHERE id=?
+        """, (work_area, salary, address, duration, contact_phone, website_link, job_type, description, job_id))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        st.error(f"Erro ao atualizar vaga: {e}")
+        return False
+    finally:
+        conn.close()
+
+def get_admin_stats():
+    conn = get_db_connection()
+    if not conn: return {}
+    try:
+        stats = {}
+        c = conn.cursor()
+        
+        # Totais
+        c.execute("SELECT COUNT(*) FROM students")
+        stats['students'] = c.fetchone()[0]
+        
+        c.execute("SELECT COUNT(*) FROM companies")
+        stats['companies'] = c.fetchone()[0]
+        
+        c.execute("SELECT COUNT(*) FROM jobs")
+        stats['jobs'] = c.fetchone()[0]
+        
+        c.execute("SELECT COUNT(*) FROM applications")
+        stats['applications'] = c.fetchone()[0]
+        
+        # Vagas por Tipo
+        df_jobs = pd.read_sql_query("SELECT job_type, COUNT(*) as count FROM jobs GROUP BY job_type", conn)
+        stats['jobs_by_type'] = df_jobs
+        
+        # Candidaturas por Status
+        df_apps = pd.read_sql_query("SELECT status, COUNT(*) as count FROM applications GROUP BY status", conn)
+        stats['apps_by_status'] = df_apps
+        
+        return stats
+    except Exception as e:
+        st.error(f"Erro ao buscar estatísticas: {e}")
+        return {}
     finally:
         conn.close()
 
@@ -654,7 +880,7 @@ def main():
             if st.session_state['user_role'] == 'student':
                 menu_option = st.radio("Painel Aluno", ["🎓 Vagas Disponíveis", "📄 Minhas Candidaturas", "👤 Meu Perfil", "💬 Chat com Suporte"])
             elif st.session_state['user_role'] == 'company':
-                menu_option = st.radio("Painel Empresa", ["➕ Cadastrar Vaga", "📋 Gerenciar Vagas", "👥 Candidatos", "💬 Chat com Suporte"])
+                menu_option = st.radio("Painel Empresa", ["➕ Cadastrar Vaga", "📋 Gerenciar Vagas", "👥 Candidatos", "� Meu Perfil", "�� Chat com Suporte"])
             elif st.session_state['user_role'] == 'admin':
                 # Check for unread messages to show notification badge
                 unread_count = 0
@@ -701,46 +927,100 @@ def main():
     if not st.session_state['logged_in'] and menu_option == "🔐 Login":
         accessible_write("🔐 Acesso ao Sistema", 2)
         
+        # Gerar CAPTCHA Matemático se não existir
+        if 'captcha_num1' not in st.session_state:
+            st.session_state['captcha_num1'] = random.randint(1, 10)
+            st.session_state['captcha_num2'] = random.randint(1, 10)
+        
         tab1, tab2, tab3 = st.tabs(["🎓 Aluno", "🏢 Empresa", "🛡️ Administrador"])
         
+        def check_captcha(user_ans):
+             correct = st.session_state['captcha_num1'] + st.session_state['captcha_num2']
+             try:
+                 return int(user_ans) == correct
+             except:
+                 return False
+
         with tab1:
             email = st.text_input("Email do Aluno")
             password = st.text_input("Senha", type="password", key="pass_student")
+            captcha_ans = st.text_input(f"Quanto é {st.session_state['captcha_num1']} + {st.session_state['captcha_num2']}?", key="cap_student")
+            
             if st.button("Entrar como Aluno"):
-                user = login_user(email, password, 'students')
-                if user:
-                    st.session_state['logged_in'] = True
-                    st.session_state['user_role'] = 'student'
-                    st.session_state['user_info'] = user[0]
-                    st.rerun()
+                if check_captcha(captcha_ans):
+                    user = login_user(email, password, 'students')
+                    if user:
+                        st.session_state['logged_in'] = True
+                        st.session_state['user_role'] = 'student'
+                        st.session_state['user_info'] = user[0]
+                        
+                        # Ativação Automática de Acessibilidade
+                        try:
+                            if len(user[0]) > 10: # Verifica se existe a coluna disability
+                                disability_type = user[0][10]
+                                if disability_type == "Visual":
+                                    st.session_state['access_audio'] = True
+                                    st.session_state['access_braille'] = True
+                                    st.toast("Acessibilidade Visual Ativada!", icon="👁️")
+                                elif disability_type == "Auditiva":
+                                    st.toast("Acessibilidade Auditiva Ativada!", icon="👂")
+                                elif disability_type == "Motora":
+                                    st.toast("Acessibilidade Motora Ativada!", icon="🦾")
+                                elif disability_type == "Mental":
+                                    st.toast("Acessibilidade Mental Ativada!", icon="🧠")
+                        except Exception:
+                            pass
+                            
+                        st.rerun()
+                    else:
+                        st.error("Email ou senha incorretos")
                 else:
-                    st.error("Email ou senha incorretos")
+                    st.error("CAPTCHA Incorreto. Tente novamente.")
+                    st.session_state['captcha_num1'] = random.randint(1, 10)
+                    st.session_state['captcha_num2'] = random.randint(1, 10)
+                    st.rerun()
 
         with tab2:
             email = st.text_input("Email da Empresa")
             password = st.text_input("Senha", type="password", key="pass_company")
+            captcha_ans = st.text_input(f"Quanto é {st.session_state['captcha_num1']} + {st.session_state['captcha_num2']}?", key="cap_company")
+            
             if st.button("Entrar como Empresa"):
-                user = login_user(email, password, 'companies')
-                if user:
-                    st.session_state['logged_in'] = True
-                    st.session_state['user_role'] = 'company'
-                    st.session_state['user_info'] = user[0]
-                    st.rerun()
+                if check_captcha(captcha_ans):
+                    user = login_user(email, password, 'companies')
+                    if user:
+                        st.session_state['logged_in'] = True
+                        st.session_state['user_role'] = 'company'
+                        st.session_state['user_info'] = user[0]
+                        st.rerun()
+                    else:
+                        st.error("Email ou senha incorretos")
                 else:
-                    st.error("Email ou senha incorretos")
+                    st.error("CAPTCHA Incorreto.")
+                    st.session_state['captcha_num1'] = random.randint(1, 10)
+                    st.session_state['captcha_num2'] = random.randint(1, 10)
+                    st.rerun()
                     
         with tab3:
             username = st.text_input("Usuário Admin")
             password = st.text_input("Senha", type="password", key="pass_admin")
+            captcha_ans = st.text_input(f"Quanto é {st.session_state['captcha_num1']} + {st.session_state['captcha_num2']}?", key="cap_admin")
+            
             if st.button("Entrar como Admin"):
-                user = login_user(username, password, 'admins', email_col='username')
-                if user:
-                    st.session_state['logged_in'] = True
-                    st.session_state['user_role'] = 'admin'
-                    st.session_state['user_info'] = user[0]
-                    st.rerun()
+                if check_captcha(captcha_ans):
+                    user = login_user(username, password, 'admins', email_col='username')
+                    if user:
+                        st.session_state['logged_in'] = True
+                        st.session_state['user_role'] = 'admin'
+                        st.session_state['user_info'] = user[0]
+                        st.rerun()
+                    else:
+                        st.error("Credenciais inválidas")
                 else:
-                    st.error("Credenciais inválidas")
+                    st.error("CAPTCHA Incorreto.")
+                    st.session_state['captcha_num1'] = random.randint(1, 10)
+                    st.session_state['captcha_num2'] = random.randint(1, 10)
+                    st.rerun()
 
     # 2. CADASTRO ALUNO
     elif not st.session_state['logged_in'] and menu_option == "🎓 Cadastro Aluno":
@@ -757,22 +1037,38 @@ def main():
                 course = st.text_input("Curso")
                 period = st.text_input("Período")
                 city = st.text_input("Cidade")
+                disability = st.selectbox("Tipo de Deficiência", ["Nenhuma", "Visual", "Auditiva", "Motora", "Mental"])
             
             photo_file = st.file_uploader("Foto de Perfil", type=['jpg', 'png', 'jpeg'])
             
             submitted = st.form_submit_button("Cadastrar")
             if submitted:
-                if name and email and password and ra:
-                    if not is_valid_email(email):
-                        st.error("Formato de email inválido.")
-                    else:
-                        photo_blob = photo_file.read() if photo_file else None
-                        if add_student(name, ra, cpf, email, password, course, period, city, photo_blob):
-                            st.success("Aluno cadastrado com sucesso! Faça login.")
-                        else:
-                            st.error("Erro ao cadastrar. Verifique se RA, CPF ou Email já existem.")
+                # Validações Rigorosas
+                errors = []
+                
+                if not name: errors.append("Nome é obrigatório.")
+                if not ra: errors.append("RA é obrigatório.")
+                if not course: errors.append("Curso é obrigatório.")
+                
+                if not is_valid_email(email):
+                    errors.append("Formato de email inválido.")
+                
+                if not validate_cpf(cpf):
+                    errors.append("CPF inválido. Verifique os dígitos.")
+                
+                pass_valid, pass_msg = validate_password_strength(password)
+                if not pass_valid:
+                    errors.append(pass_msg)
+                
+                if errors:
+                    for err in errors:
+                        st.error(f"❌ {err}")
                 else:
-                    st.warning("Preencha os campos obrigatórios.")
+                    photo_blob = photo_file.read() if photo_file else None
+                    if add_student(name, ra, cpf, email, password, course, period, city, photo_blob, disability):
+                        st.success("Aluno cadastrado com sucesso! Faça login.")
+                    else:
+                        st.error("Erro ao cadastrar. Verifique se RA, CPF ou Email já existem.")
 
     # 3. CADASTRO EMPRESA
     elif not st.session_state['logged_in'] and menu_option == "🏢 Cadastro Empresa":
@@ -792,17 +1088,34 @@ def main():
             
             submitted = st.form_submit_button("Cadastrar")
             if submitted:
-                if name and email and password and cnpj:
-                    if not is_valid_email(email):
-                        st.error("Formato de email inválido.")
-                    else:
-                        photo_blob = photo_file.read() if photo_file else None
-                        if add_company(name, cnpj, address, phone, email, password, photo_blob):
-                            st.success("Empresa cadastrada com sucesso! Faça login.")
-                        else:
-                            st.error("Erro ao cadastrar. Verifique se CNPJ ou Email já existem.")
+                # Validações Rigorosas
+                errors = []
+                
+                if not name: errors.append("Nome da Empresa é obrigatório.")
+                if not cnpj: errors.append("CNPJ é obrigatório.")
+                if not email: errors.append("Email é obrigatório.")
+                if not password: errors.append("Senha é obrigatória.")
+                
+                if email and not is_valid_email(email):
+                    errors.append("Formato de email inválido.")
+                
+                if cnpj and not validate_cnpj(cnpj):
+                    errors.append("CNPJ inválido. Verifique os dígitos.")
+                
+                if password:
+                    pass_valid, pass_msg = validate_password_strength(password)
+                    if not pass_valid:
+                        errors.append(pass_msg)
+                
+                if errors:
+                    for err in errors:
+                        st.error(f"❌ {err}")
                 else:
-                    st.warning("Preencha os campos obrigatórios.")
+                    photo_blob = photo_file.read() if photo_file else None
+                    if add_company(name, cnpj, address, phone, email, password, photo_blob):
+                        st.success("Empresa cadastrada com sucesso! Faça login.")
+                    else:
+                        st.error("Erro ao cadastrar. Verifique se CNPJ ou Email já existem.")
 
     # 4. CADASTRO ADMIN
     elif not st.session_state['logged_in'] and menu_option == "🛡️ Cadastro Admin":
@@ -817,16 +1130,28 @@ def main():
             
             submitted = st.form_submit_button("Cadastrar Admin")
             if submitted:
-                if username and password:
-                    if password == confirm_password:
-                        if add_admin(username, password):
-                            st.success("Administrador cadastrado com sucesso! Faça login.")
-                        else:
-                            st.error("Erro ao cadastrar. Usuário já existe.")
-                    else:
-                        st.error("As senhas não coincidem.")
+                # Validações Rigorosas
+                errors = []
+                
+                if not username: errors.append("Usuário é obrigatório.")
+                if not password: errors.append("Senha é obrigatória.")
+                
+                if password != confirm_password:
+                    errors.append("As senhas não coincidem.")
+                
+                if password:
+                    pass_valid, pass_msg = validate_password_strength(password)
+                    if not pass_valid:
+                        errors.append(pass_msg)
+                
+                if errors:
+                    for err in errors:
+                        st.error(f"❌ {err}")
                 else:
-                    st.warning("Preencha todos os campos.")
+                    if add_admin(username, password):
+                        st.success("Administrador cadastrado com sucesso! Faça login.")
+                    else:
+                        st.error("Erro ao cadastrar. Usuário já existe.")
 
     # 5. PAINEL ALUNO
     elif st.session_state['logged_in'] and st.session_state['user_role'] == 'student':
@@ -881,23 +1206,121 @@ def main():
             accessible_write("📄 Minhas Candidaturas", 2)
             conn = sqlite3.connect('unis_jobs.db')
             query = f"""
-                SELECT j.company_name, j.work_area, a.status, j.salary
+                SELECT j.company_name, j.work_area, a.status, j.salary, a.start_date, a.end_date, a.feedback_comment, a.student_effort, a.performance_score
                 FROM applications a
                 JOIN jobs j ON a.job_id = j.id
                 WHERE a.student_id = {st.session_state['user_info'][0]}
             """
             df_my_apps = pd.read_sql_query(query, conn)
             conn.close()
-            st.dataframe(df_my_apps)
+            
+            if not df_my_apps.empty:
+                for idx, row in df_my_apps.iterrows():
+                    with st.container(border=True):
+                         st.subheader(f"{row['work_area']} na {row['company_name']}")
+                         st.write(f"**Status:** {row['Status']}")
+                         st.write(f"**Salário:** R$ {row['salary']}")
+                         
+                         # Feedback Section
+                         if row['feedback_comment'] or row['performance_score']:
+                             st.markdown("---")
+                             st.markdown("### 📝 Avaliação da Empresa")
+                             if row['performance_score']:
+                                 st.write(f"**Nota de Desenvolvimento:** {row['performance_score']}/10 ⭐")
+                             if row['student_effort']:
+                                 st.write(f"**Esforço e Dedicação:** {row['student_effort']}")
+                             if row['feedback_comment']:
+                                 st.info(f"**Comentário:** {row['feedback_comment']}")
+                         
+                         # Timer Logic
+                         if row['start_date'] and row['Status'] in ['Aprovado', 'Contratado', 'Encerrado']:
+                              try:
+                                   # Tenta converter string para data
+                                   start = datetime.strptime(str(row['start_date']).split()[0], '%Y-%m-%d').date()
+                                   
+                                   if row['end_date']:
+                                        end = datetime.strptime(str(row['end_date']).split()[0], '%Y-%m-%d').date()
+                                        is_active = False
+                                   else:
+                                        end = datetime.now().date()
+                                        is_active = True
+                                   
+                                   delta = end - start
+                                   days = delta.days
+                                   
+                                   if days < 0: days = 0 # Evitar negativos se data futura
+                                   
+                                   years = days // 365
+                                   months = (days % 365) // 30
+                                   d = (days % 365) % 30
+                                   
+                                   duration_str = ""
+                                   if years > 0: duration_str += f"{years} anos, "
+                                   if months > 0: duration_str += f"{months} meses e "
+                                   duration_str += f"{d} dias"
+                                   
+                                   if is_active:
+                                        st.success(f"⏱️ Tempo de Trabalho: **{duration_str}** (Em andamento)")
+                                   else:
+                                        st.info(f"⏱️ Tempo Total Trabalhado: **{duration_str}** (Encerrado)")
+                                        
+                              except Exception as e:
+                                   pass # Silencioso se erro na data
+            else:
+                st.info("Você ainda não se candidatou a nenhuma vaga.")
             
         elif menu_option == "👤 Meu Perfil":
             accessible_write("👤 Meu Perfil", 2)
             user = st.session_state['user_info']
-            st.write(f"**Nome:** {user[1]}")
-            st.write(f"**RA:** {user[2]}")
-            st.write(f"**Curso:** {user[6]}")
-            if user[9]: # Photo
-                safe_image_display(user[9], caption="Foto de Perfil", width=200)
+            # user structure: id(0), name(1), ra(2), cpf(3), email(4), password(5), course(6), period(7), city(8), photo(9), disability(10)
+            
+            tab_view, tab_edit = st.tabs(["👁️ Visualizar", "✏️ Editar"])
+            
+            with tab_view:
+                col_p1, col_p2 = st.columns([1, 2])
+                with col_p1:
+                     if user[9]: 
+                        safe_image_display(user[9], caption="Foto Atual", width=200)
+                     else:
+                        st.image("https://via.placeholder.com/150", width=150, caption="Sem foto")
+                with col_p2:
+                     st.markdown(f"### {user[1]}")
+                     st.write(f"**RA:** {user[2]}")
+                     st.write(f"**Curso:** {user[6]} - {user[7]}º Período")
+                     st.write(f"**Email:** {user[4]}")
+                     st.write(f"**Cidade:** {user[8]}")
+                     st.write(f"**Deficiência:** {user[10]}")
+
+            with tab_edit:
+                with st.form("edit_student_profile"):
+                    st.subheader("Editar Informações")
+                    
+                    new_email = st.text_input("Email", value=user[4])
+                    new_course = st.text_input("Curso", value=user[6])
+                    new_period = st.text_input("Período", value=user[7])
+                    new_city = st.text_input("Cidade", value=user[8])
+                    
+                    dis_options = ["Nenhuma", "Visual", "Auditiva", "Motora", "Mental"]
+                    current_dis = user[10] if user[10] in dis_options else "Nenhuma"
+                    new_disability = st.selectbox("Deficiência", dis_options, index=dis_options.index(current_dis))
+                    
+                    new_photo = st.file_uploader("Nova Foto de Perfil (Deixe vazio para manter)", type=['jpg', 'png'])
+                    
+                    submitted = st.form_submit_button("Salvar Alterações")
+                    if submitted:
+                        if not is_valid_email(new_email):
+                            st.error("Email inválido.")
+                        else:
+                            photo_blob = new_photo.read() if new_photo else None
+                            # Se não enviou nova foto, passa None para a função DB, que deve tratar isso?
+                            # Minha função DB update_student_profile trata photo_blob=None como "não atualizar" se eu fiz certo?
+                            # Verificando a função DB: if photo_blob: query += ", photo=?" ...
+                            # Sim, se photo_blob for None, não atualiza a foto. PERFEITO.
+                            
+                            if update_student_profile(user[0], new_email, new_course, new_period, new_city, photo_blob, new_disability):
+                                st.success("Perfil atualizado! As alterações aparecerão no próximo login.")
+                            else:
+                                st.error("Erro ao atualizar perfil.")
 
         elif menu_option == "💬 Chat com Suporte":
             accessible_write("💬 Chat com Suporte", 2)
@@ -953,13 +1376,41 @@ def main():
             st.header("📋 Minhas Vagas")
             df_jobs = get_jobs(st.session_state['user_info'][0])
             if not df_jobs.empty:
-                st.dataframe(df_jobs)
-                st.subheader("Excluir Vaga")
-                job_to_delete = st.selectbox("Selecione o ID da vaga para excluir", df_jobs['id'].tolist())
-                if st.button("Excluir Vaga Selecionada"):
-                    delete_job(job_to_delete)
-                    st.success("Vaga excluída.")
-                    st.rerun()
+                for idx, row in df_jobs.iterrows():
+                    with st.expander(f"📝 {row['work_area']} (ID: {row['id']}) - {row['status']}"):
+                        # Tab system for Edit vs View logic if needed, but Form is enough
+                        with st.form(key=f"edit_job_{row['id']}"):
+                            st.subheader("Editar Vaga")
+                            col_e1, col_e2 = st.columns(2)
+                            with col_e1:
+                                e_area = st.text_input("Área de Atuação", value=row['work_area'])
+                                e_salary = st.number_input("Salário", value=float(row['salary']), min_value=0.0)
+                                e_address = st.text_input("Local", value=row['address'])
+                                e_link = st.text_input("Site", value=row['website_link'])
+                            with col_e2:
+                                e_duration = st.text_input("Duração", value=row['duration'])
+                                e_contact = st.text_input("Contato", value=row['contact_phone'])
+                                
+                                type_opts = ["Emprego", "Estágio", "Trainee", "Jovem Aprendiz"]
+                                curr_type = row['job_type'] if row['job_type'] in type_opts else "Emprego"
+                                e_type = st.selectbox("Tipo", type_opts, index=type_opts.index(curr_type))
+                                
+                                e_desc = st.text_area("Descrição Detalhada", value=row.get('description', '') if row.get('description') else "")
+                            
+                            if st.form_submit_button("💾 Salvar Alterações"):
+                                if update_job(row['id'], e_area, e_salary, e_address, e_duration, e_contact, e_link, e_type, e_desc):
+                                    st.success("Vaga atualizada com sucesso!")
+                                    st.rerun()
+                                else:
+                                    st.error("Erro ao atualizar vaga.")
+                        
+                        st.markdown("---")
+                        col_del1, col_del2 = st.columns([4, 1])
+                        with col_del2:
+                            if st.button(f"🗑️ Excluir", key=f"del_job_{row['id']}"):
+                                delete_job(row['id'])
+                                st.success("Vaga excluída.")
+                                st.rerun()
             else:
                 st.info("Nenhuma vaga cadastrada.")
 
@@ -968,15 +1419,119 @@ def main():
             df_apps = get_applications(st.session_state['user_info'][0])
             if not df_apps.empty:
                 for idx, row in df_apps.iterrows():
-                    with st.expander(f"{row['Aluno']} - {row['Vaga']}"):
+                    with st.expander(f"{row['Aluno']} - {row['Vaga']} ({row['Status']})"):
                         st.write(f"**Email:** {row['Email Aluno']}")
-                        st.write(f"**Status:** {row['Status']}")
+                        st.write(f"**Status Atual:** {row['Status']}")
+                        
+                        if row['start_date']:
+                            st.write(f"**Início:** {row['start_date']}")
+                        if row['end_date']:
+                             st.write(f"**Término:** {row['end_date']}")
+
                         if row['resume']:
-                            st.download_button("Baixar Currículo", row['resume'], file_name=f"curriculo_{row['Aluno']}.pdf")
+                            st.download_button("Baixar Currículo", row['resume'], file_name=f"curriculo_{row['Aluno']}.pdf", key=f"dl_{row['ID Candidatura']}")
+                        
+                        st.divider()
+                        st.write("Atualizar Status:")
+                        
+                        col_s1, col_s2, col_s3 = st.columns(3)
+                        with col_s1:
+                             # Define index seguro
+                             status_opts = ["Pendente", "Aprovado", "Reprovado", "Contratado", "Encerrado"]
+                             curr_idx = status_opts.index(row['Status']) if row['Status'] in status_opts else 0
+                             new_status = st.selectbox("Novo Status", status_opts, key=f"st_{row['ID Candidatura']}", index=curr_idx)
+                        
+                        start_d = None
+                        end_d = None
+                        
+                        with col_s2:
+                             if new_status in ["Aprovado", "Contratado"]:
+                                  # Se já tem data, usa ela, senão hoje
+                                  default_start = datetime.strptime(str(row['start_date']).split()[0], '%Y-%m-%d').date() if row['start_date'] else datetime.now().date()
+                                  start_d = st.date_input("Data de Início", value=default_start, key=f"sd_{row['ID Candidatura']}")
+                             if new_status == "Encerrado":
+                                  default_end = datetime.strptime(str(row['end_date']).split()[0], '%Y-%m-%d').date() if row['end_date'] else datetime.now().date()
+                                  end_d = st.date_input("Data de Término", value=default_end, key=f"ed_{row['ID Candidatura']}")
+
+                        with col_s3:
+                             st.write("") # Spacer
+                             st.write("") 
+                             if st.button("Salvar Alterações", key=f"btn_up_{row['ID Candidatura']}"):
+                                  update_application_status(row['ID Candidatura'], new_status, start_d, end_d)
+                                  st.success("Status atualizado!")
+                                  st.rerun()
+                        
+                        # --- Área de Avaliação (Feedback) ---
+                        if new_status in ["Contratado", "Encerrado"]:
+                            st.markdown("---")
+                            st.subheader("📝 Avaliação do Aluno")
+                            
+                            with st.form(key=f"feedback_form_{row['ID Candidatura']}"):
+                                feedback_comment = st.text_area("Comentário sobre o desempenho", value=row['feedback_comment'] if row['feedback_comment'] else "")
+                                student_effort = st.text_input("Esforço e Dedicação (Ex: Excelente, Proativo)", value=row['student_effort'] if row['student_effort'] else "")
+                                performance_score = st.slider("Nota de Desenvolvimento (0 a 10)", 0, 10, value=int(row['performance_score']) if row['performance_score'] else 5)
+                                
+                                if st.form_submit_button("Salvar Avaliação"):
+                                    # Update using the enhanced update function (assumes function signature updated)
+                                    update_application_status(row['ID Candidatura'], new_status, start_d, end_d, feedback_comment, student_effort, performance_score)
+                                    st.success("Avaliação registrada com sucesso!")
+                                    st.rerun()
+
             else:
                 st.info("Nenhum candidato ainda.")
 
-        elif menu_option == "💬 Chat com Suporte":
+        elif menu_option == "� Meu Perfil":
+            accessible_write("👤 Perfil da Empresa", 2)
+            user = st.session_state['user_info']
+            
+            # Fetch fresh data
+            conn = get_db_connection()
+            if conn:
+                 try:
+                     fresh_user = conn.execute("SELECT * FROM companies WHERE id=?", (user[0],)).fetchone()
+                     if fresh_user: user = fresh_user
+                 except: pass
+                 finally: conn.close()
+            
+            # Schema: id(0), name(1), cnpj(2), address(3), phone(4), email(5), password(6), photo(7), description(8)
+            
+            tab_view, tab_edit = st.tabs(["👁️ Visualizar", "✏️ Editar"])
+            
+            with tab_view:
+                 col_c1, col_c2 = st.columns([1, 2])
+                 with col_c1:
+                      if user[7]: 
+                           safe_image_display(user[7], width=200)
+                      else:
+                           st.image("https://via.placeholder.com/150", width=150, caption="Sem Logo")
+                 with col_c2:
+                      st.markdown(f"### {user[1]}")
+                      st.write(f"**CNPJ:** {user[2]}")
+                      st.write(f"**Email:** {user[5]}")
+                      st.write(f"**Telefone:** {user[4]}")
+                      st.write(f"**Endereço:** {user[3]}")
+                      if len(user) > 8 and user[8]:
+                           st.write(f"**Descrição:** {user[8]}")
+            
+            with tab_edit:
+                 with st.form("edit_company_profile"):
+                      new_email = st.text_input("Email", value=user[5])
+                      new_address = st.text_input("Endereço", value=user[3])
+                      new_phone = st.text_input("Telefone", value=user[4])
+                      
+                      current_desc = user[8] if len(user) > 8 and user[8] else ""
+                      new_desc = st.text_area("Descrição da Empresa", value=current_desc)
+                      
+                      new_logo = st.file_uploader("Novo Logo (Deixe vazio para manter)", type=['jpg', 'png'])
+                      
+                      if st.form_submit_button("Salvar Alterações"):
+                           logo_blob = new_logo.read() if new_logo else None
+                           if update_company_profile(user[0], new_email, new_address, new_phone, new_desc, logo_blob):
+                                st.success("Perfil atualizado! As alterações aparecerão no próximo login.")
+                           else:
+                                st.error("Erro ao atualizar.")
+
+        elif menu_option == "�� Chat com Suporte":
             accessible_write("💬 Chat com Suporte", 2)
             st.info("Descreva seu problema abaixo. Um administrador será notificado.")
             
@@ -1006,16 +1561,39 @@ def main():
     elif st.session_state['logged_in'] and st.session_state['user_role'] == 'admin':
         if menu_option == "📊 Visão Geral":
             accessible_write("📊 Dashboard Administrativo", 2)
-            conn = sqlite3.connect('unis_jobs.db')
-            n_students = pd.read_sql_query("SELECT count(*) as c FROM students", conn)['c'][0]
-            n_companies = pd.read_sql_query("SELECT count(*) as c FROM companies", conn)['c'][0]
-            n_jobs = pd.read_sql_query("SELECT count(*) as c FROM jobs", conn)['c'][0]
-            conn.close()
             
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Alunos", n_students)
-            col2.metric("Empresas", n_companies)
-            col3.metric("Vagas", n_jobs)
+            stats = get_admin_stats()
+            
+            if stats:
+                col1, col2, col3, col4 = st.columns(4)
+                col1.metric("Alunos", stats.get('students', 0))
+                col2.metric("Empresas", stats.get('companies', 0))
+                col3.metric("Vagas", stats.get('jobs', 0))
+                col4.metric("Candidaturas", stats.get('applications', 0))
+                
+                st.markdown("---")
+                
+                c1, c2 = st.columns(2)
+                
+                with c1:
+                    st.subheader("Vagas por Tipo")
+                    df_jobs_type = stats.get('jobs_by_type', pd.DataFrame())
+                    if not df_jobs_type.empty:
+                        fig1 = px.pie(df_jobs_type, values='count', names='job_type', title='Distribuição de Vagas')
+                        st.plotly_chart(fig1, use_container_width=True)
+                    else:
+                        st.info("Sem dados de vagas.")
+                        
+                with c2:
+                    st.subheader("Candidaturas por Status")
+                    df_apps_status = stats.get('apps_by_status', pd.DataFrame())
+                    if not df_apps_status.empty:
+                         fig2 = px.bar(df_apps_status, x='status', y='count', title='Status das Candidaturas', color='status')
+                         st.plotly_chart(fig2, use_container_width=True)
+                    else:
+                        st.info("Sem dados de candidaturas.")
+            else:
+                st.error("Não foi possível carregar as estatísticas.")
             
         elif menu_option == "📋 Gerenciar Vagas":
             st.header("📋 Todas as Vagas")
