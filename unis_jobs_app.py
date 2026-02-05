@@ -2,7 +2,7 @@ import streamlit as st
 import sqlite3
 import hashlib
 import pandas as pd
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 import io
 from PIL import Image
 import re
@@ -17,9 +17,115 @@ from reportlab.lib.styles import getSampleStyleSheet
 import plotly.express as px
 import random
 
+st.set_page_config(
+    page_title="Unis Estágio e Emprego",
+    page_icon="🎓",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
 # -----------------------------------------------------------------------------
-# 2. UTILS & ACCESSIBILITY
+# 2. UTILS & ACCESSIBILITY & SECURITY
 # -----------------------------------------------------------------------------
+def inject_custom_css():
+    st.markdown("""
+    <style>
+        /* Moderniza Botões */
+        .stButton > button {
+            border-radius: 12px;
+            font-weight: 600;
+            border: none;
+            transition: all 0.3s ease;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .stButton > button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 5px 15px rgba(0,0,0,0.2);
+        }
+        
+        /* Moderniza Inputs */
+        .stTextInput > div > div > input {
+            border-radius: 10px;
+            padding: 10px 15px;
+        }
+        
+        /* Cards de Métricas */
+        [data-testid="stMetric"] {
+            background: rgba(255, 255, 255, 0.05);
+            padding: 20px;
+            border-radius: 15px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            box-shadow: 0 4px 6px rgba(0,0,0,0.05);
+        }
+        
+        /* Tabs Modernas */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 10px;
+        }
+        .stTabs [data-baseweb="tab"] {
+            border-radius: 8px;
+            padding: 10px 20px;
+        }
+        
+        /* Expander Moderno */
+        .streamlit-expanderHeader {
+            border-radius: 10px;
+            background-color: rgba(255, 255, 255, 0.02);
+        }
+        
+        /* Responsividade Mobile e Auto-Ajuste */
+        @media (max-width: 768px) {
+            .stApp { padding-top: 10px; }
+            .stButton > button { 
+                width: 100%; 
+                margin-bottom: 8px; 
+                padding: 12px;
+            }
+            .stTextInput > div > div > input {
+                font-size: 16px; /* Evita zoom no iOS */
+            }
+            [data-testid="stMetric"] {
+                margin-bottom: 10px;
+                padding: 15px;
+            }
+            h1 { font-size: 1.8rem !important; }
+            h2 { font-size: 1.5rem !important; }
+            h3 { font-size: 1.2rem !important; }
+            
+            /* Ajuste de tabelas para scroll horizontal */
+            .stDataFrame { overflow-x: auto; display: block; }
+        }
+    </style>
+    """, unsafe_allow_html=True)
+
+def check_login_attempts():
+    """Verifica se o usuário está bloqueado por muitas tentativas falhas."""
+    if 'login_attempts' not in st.session_state: st.session_state['login_attempts'] = 0
+    if 'lockout_time' not in st.session_state: st.session_state['lockout_time'] = None
+
+    if st.session_state['lockout_time']:
+        if datetime.now() < st.session_state['lockout_time']:
+            remaining = (st.session_state['lockout_time'] - datetime.now()).seconds
+            st.error(f"🔒 Sistema bloqueado temporariamente por segurança. Aguarde {remaining} segundos.")
+            return False
+        else:
+            # Tempo expirou, resetar
+            st.session_state['lockout_time'] = None
+            st.session_state['login_attempts'] = 0
+    return True
+
+def register_failed_login():
+    """Registra falha de login e bloqueia se necessário."""
+    st.session_state['login_attempts'] += 1
+    if st.session_state['login_attempts'] >= 3:
+        st.session_state['lockout_time'] = datetime.now() + timedelta(seconds=30)
+        st.error("⚠️ 3 tentativas falhas. Conta bloqueada por 30 segundos.")
+    else:
+        attempts_left = 3 - st.session_state['login_attempts']
+        st.warning(f"Credenciais incorretas. Você tem mais {attempts_left} tentativas antes do bloqueio temporário.")
+
 BRAILLE_MAP = {
     'a': '⠁', 'b': '⠃', 'c': '⠉', 'd': '⠙', 'e': '⠑', 'f': '⠋', 'g': '⠛', 'h': '⠓', 'i': '⠊', 'j': '⠚',
     'k': '⠅', 'l': '⠇', 'm': '⠍', 'n': '⠝', 'o': '⠕', 'p': '⠏', 'q': '⠟', 'r': '⠗', 's': '⠎', 't': '⠞',
@@ -170,133 +276,131 @@ def get_db_connection():
         st.error(f"Erro ao conectar ao banco de dados: {e}")
         return None
 
+def ensure_schema_integrity(conn):
+    """Verifica e repara automaticamente o esquema do banco de dados (Self-Healing)."""
+    c = conn.cursor()
+    
+    # Definição do Esquema Esperado
+    schema = {
+        'students': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'name': 'TEXT',
+            'ra': 'TEXT UNIQUE',
+            'cpf': 'TEXT UNIQUE',
+            'email': 'TEXT UNIQUE',
+            'password': 'TEXT',
+            'course': 'TEXT',
+            'period': 'TEXT',
+            'city': 'TEXT',
+            'photo': 'BLOB',
+            'disability': 'TEXT'
+        },
+        'companies': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'name': 'TEXT',
+            'cnpj': 'TEXT UNIQUE',
+            'address': 'TEXT',
+            'phone': 'TEXT',
+            'email': 'TEXT UNIQUE',
+            'password': 'TEXT',
+            'photo': 'BLOB',
+            'description': 'TEXT'
+        },
+        'jobs': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'company_id': 'INTEGER',
+            'company_name': 'TEXT',
+            'website_link': 'TEXT',
+            'work_area': 'TEXT',
+            'duration': 'TEXT',
+            'address': 'TEXT',
+            'salary': 'REAL',
+            'contact_phone': 'TEXT',
+            'status': 'TEXT',
+            'job_type': "TEXT DEFAULT 'Emprego'",
+            'description': 'TEXT',
+            'FOREIGN KEY(company_id)': 'REFERENCES companies(id)'
+        },
+        'applications': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'student_id': 'INTEGER',
+            'job_id': 'INTEGER',
+            'resume': 'BLOB',
+            'status': 'TEXT',
+            'start_date': 'TEXT',
+            'end_date': 'TEXT',
+            'feedback_comment': 'TEXT',
+            'student_effort': 'TEXT',
+            'performance_score': 'INTEGER',
+            'FOREIGN KEY(student_id)': 'REFERENCES students(id)',
+            'FOREIGN KEY(job_id)': 'REFERENCES jobs(id)'
+        },
+        'admins': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'username': 'TEXT UNIQUE',
+            'password': 'TEXT'
+        },
+        'support_chats': {
+            'id': 'INTEGER PRIMARY KEY AUTOINCREMENT',
+            'user_id': 'INTEGER',
+            'user_role': 'TEXT',
+            'sender': 'TEXT',
+            'message': 'TEXT',
+            'timestamp': 'DATETIME DEFAULT CURRENT_TIMESTAMP',
+            'read_by_admin': 'BOOLEAN DEFAULT 0'
+        }
+    }
+
+    for table, columns in schema.items():
+        # 1. Criar tabela se não existir
+        col_defs = []
+        foreign_keys = []
+        for col_name, col_type in columns.items():
+            if col_name.startswith('FOREIGN'):
+                foreign_keys.append(f"{col_name} {col_type}")
+            else:
+                col_defs.append(f"{col_name} {col_type}")
+        
+        full_defs = col_defs + foreign_keys
+        create_query = f"CREATE TABLE IF NOT EXISTS {table} ({', '.join(full_defs)})"
+        try:
+            c.execute(create_query)
+        except sqlite3.OperationalError as e:
+            # Tentar criar sem FK se der erro, ou apenas logar
+            st.error(f"Erro ao criar tabela {table}: {e}")
+        
+        # 2. Verificar colunas ausentes (Self-Healing)
+        try:
+            c.execute(f"PRAGMA table_info({table})")
+            existing_cols = {row[1] for row in c.fetchall()}
+            
+            for col_name, col_type in columns.items():
+                if col_name.startswith('FOREIGN'): continue 
+                
+                if col_name not in existing_cols:
+                    try:
+                        # Extrair tipo básico para ALTER TABLE
+                        alter_type = col_type.split('PRIMARY')[0].split('UNIQUE')[0].strip()
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {alter_type}")
+                    except sqlite3.OperationalError:
+                        pass 
+        except Exception:
+            pass
+
+    conn.commit()
+
 def init_db():
     conn = get_db_connection()
     if not conn: return
     try:
+        ensure_schema_integrity(conn)
+        
+        # Admin padrão
         c = conn.cursor()
-        
-        # Tabela Alunos
-        c.execute('''CREATE TABLE IF NOT EXISTS students (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        name TEXT,
-                        ra TEXT UNIQUE,
-                        cpf TEXT UNIQUE,
-                        email TEXT UNIQUE,
-                        password TEXT,
-                        course TEXT,
-                        period TEXT,
-                        city TEXT,
-                        photo BLOB,
-                        disability TEXT
-                    )''')
-        
-        # Migração para adicionar coluna disability se não existir (para bancos existentes)
-        try:
-            c.execute("ALTER TABLE students ADD COLUMN disability TEXT")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass # Coluna já existe
-        
-        # Tabela Empresas
-        c.execute('''CREATE TABLE IF NOT EXISTS companies (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        name TEXT,
-                        cnpj TEXT UNIQUE,
-                        address TEXT,
-                        phone TEXT,
-                        email TEXT UNIQUE,
-                        password TEXT,
-                        photo BLOB
-                    )''')
-        
-        # Tabela Vagas
-        c.execute('''CREATE TABLE IF NOT EXISTS jobs (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        company_id INTEGER,
-                        company_name TEXT,
-                        website_link TEXT,
-                        work_area TEXT,
-                        duration TEXT,
-                        address TEXT,
-                        salary REAL,
-                        contact_phone TEXT,
-                        status TEXT,
-                        job_type TEXT DEFAULT 'Emprego',
-                        FOREIGN KEY(company_id) REFERENCES companies(id)
-                    )''')
-        
-        # Tabela Candidaturas
-        c.execute('''CREATE TABLE IF NOT EXISTS applications (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        student_id INTEGER,
-                        job_id INTEGER,
-                        resume BLOB,
-                        status TEXT,
-                        start_date TEXT,
-                        end_date TEXT,
-                        feedback_comment TEXT,
-                        student_effort TEXT,
-                        performance_score INTEGER,
-                        FOREIGN KEY(student_id) REFERENCES students(id),
-                        FOREIGN KEY(job_id) REFERENCES jobs(id)
-                    )''')
-        
-        # Migração para adicionar colunas de data se não existirem
-        try:
-            c.execute("ALTER TABLE applications ADD COLUMN start_date TEXT")
-            c.execute("ALTER TABLE applications ADD COLUMN end_date TEXT")
-            c.execute("ALTER TABLE applications ADD COLUMN feedback_comment TEXT")
-            c.execute("ALTER TABLE applications ADD COLUMN student_effort TEXT")
-            c.execute("ALTER TABLE applications ADD COLUMN performance_score INTEGER")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass # Colunas já existem
-
-        # Migração para descrição de empresas
-        try:
-            c.execute("ALTER TABLE companies ADD COLUMN description TEXT")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass 
-
-        # Migração para descrição de vagas
-        try:
-            c.execute("ALTER TABLE jobs ADD COLUMN description TEXT")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass 
-
-        # Migração para tipo de vaga
-        try:
-            c.execute("ALTER TABLE jobs ADD COLUMN job_type TEXT DEFAULT 'Emprego'")
-            conn.commit()
-        except sqlite3.OperationalError:
-            pass 
-                    
-        # Tabela Admin
-        c.execute('''CREATE TABLE IF NOT EXISTS admins (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        username TEXT UNIQUE,
-                        password TEXT
-                    )''')
-        
-        # Criar admin padrão se não existir
         c.execute("SELECT * FROM admins WHERE username = 'admin'")
         if not c.fetchone():
             admin_pass = hashlib.sha256("admin123".encode()).hexdigest()
             c.execute("INSERT INTO admins (username, password) VALUES (?, ?)", ('admin', admin_pass))
-        
-        # Tabela Chat de Suporte
-        c.execute('''CREATE TABLE IF NOT EXISTS support_chats (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        user_id INTEGER,
-                        user_role TEXT,
-                        sender TEXT,
-                        message TEXT,
-                        timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-                        read_by_admin BOOLEAN DEFAULT 0
-                    )''')
             
         conn.commit()
     except sqlite3.Error as e:
@@ -842,10 +946,127 @@ def generate_full_report_pdf():
         conn.close()
 
 # -----------------------------------------------------------------------------
-# 12. MAIN APPLICATION
+# 12. HELP & TUTORIAL SYSTEM
+# -----------------------------------------------------------------------------
+def show_help_guide(user_role=None):
+    accessible_write("📘 Guia de Uso - Unis Estágio e Emprego", 1)
+    
+    st.markdown("""
+    Bem-vindo ao sistema de carreiras do Grupo Unis! Este guia foi criado para ajudar você a aproveitar ao máximo todas as funcionalidades da plataforma.
+    Selecione abaixo o seu perfil para ver o passo a passo detalhado.
+    """)
+    
+    if user_role is None:
+        st.info("Você está visualizando o guia público. Faça login para ver opções específicas do seu perfil.")
+        
+        with st.expander("🎓 Sou Aluno - Primeiros Passos", expanded=True):
+            st.markdown("""
+            **1. Cadastro:**
+            - No menu lateral, selecione **"🎓 Cadastro Aluno"**.
+            - Preencha seus dados pessoais, RA e curso.
+            - **Importante:** Se você tiver alguma necessidade especial, marque a opção de acessibilidade correspondente.
+            
+            **2. Login:**
+            - Vá em **"🔐 Login"** > aba **"Aluno"**.
+            - Use seu email e senha cadastrados.
+            - Resolva o desafio matemático de segurança.
+            
+            **O que você pode fazer:**
+            - ✅ Visualizar vagas de estágio, trainee e emprego.
+            - ✅ Candidatar-se com um clique (enviando seu currículo).
+            - ✅ Acompanhar o status das suas candidaturas.
+            - ✅ Receber feedback das empresas sobre seu desempenho.
+            """)
+            
+        with st.expander("🏢 Sou Empresa - Como Contratar"):
+            st.markdown("""
+            **1. Cadastro:**
+            - No menu lateral, selecione **"🏢 Cadastro Empresa"**.
+            - Informe CNPJ, nome e contatos.
+            
+            **2. Login:**
+            - Vá em **"🔐 Login"** > aba **"Empresa"**.
+            
+            **O que você pode fazer:**
+            - ✅ Divulgar vagas ilimitadas.
+            - ✅ Receber currículos diretamente na plataforma.
+            - ✅ Gerenciar processos seletivos.
+            - ✅ Avaliar candidatos e dar feedback estruturado.
+            """)
+            
+    elif user_role == 'student':
+        with st.expander("🎓 Guia do Aluno", expanded=True):
+            st.markdown("""
+            ### 🔍 Encontrando Vagas
+            1. No menu lateral, clique em **"🎓 Vagas Disponíveis"**.
+            2. Você verá uma lista com todas as oportunidades.
+            3. Use os filtros para buscar por área, tipo (Estágio/Emprego) ou cidade.
+            4. Clique em **"Ver Detalhes"** para saber mais sobre a vaga.
+            
+            ### 📝 Candidatando-se
+            1. Dentro dos detalhes da vaga, clique no botão **"Candidatar-se"**.
+            2. Você precisará anexar seu currículo (PDF) se ainda não tiver feito isso recentemente.
+            
+            ### 📊 Acompanhando Processos
+            1. Vá em **"📄 Minhas Candidaturas"**.
+            2. Aqui você vê o status de cada vaga:
+               - 🟡 **Pendente:** A empresa ainda não analisou.
+               - 🟢 **Aprovado:** Parabéns! A empresa entrará em contato.
+               - 🔴 **Reprovado:** Infelizmente não foi dessa vez.
+               - ⚫ **Encerrado:** A vaga foi fechada.
+            3. **Feedback:** Se a empresa avaliou seu desempenho, você verá uma nota e comentários para ajudar no seu desenvolvimento profissional.
+            
+            ### 👤 Editando Perfil
+            - Vá em **"👤 Meu Perfil"** para atualizar sua foto, curso ou corrigir dados errados.
+            """)
+
+    elif user_role == 'company':
+        with st.expander("🏢 Guia da Empresa", expanded=True):
+            st.markdown("""
+            ### ➕ Criando uma Vaga
+            1. No menu lateral, clique em **"➕ Cadastrar Vaga"**.
+            2. Preencha todos os campos: título, salário, descrição detalhada, requisitos.
+            3. Clique em **Salvar**. A vaga fica visível imediatamente para os alunos.
+            
+            ### 📋 Gerenciando Vagas
+            1. Vá em **"📋 Gerenciar Vagas"**.
+            2. Aqui você pode **Editar** informações de uma vaga ou **Excluir** vagas antigas.
+            
+            ### 👥 Selecionando Candidatos
+            1. Vá em **"👥 Candidatos"**.
+            2. Selecione a vaga que deseja analisar.
+            3. Você verá a lista de alunos interessados.
+            4. **Ações:**
+               - 📄 **Ver Currículo:** Baixa o PDF do aluno.
+               - ✅ **Aprovar/Reprovar:** Muda o status no painel do aluno.
+               - ⭐ **Avaliar:** Dê uma nota e feedback sobre o desempenho do aluno (muito importante para o aprendizado deles!).
+            
+            ### 👤 Perfil da Empresa
+            - Mantenha seus dados de contato e descrição atualizados na aba **"👤 Meu Perfil"**.
+            """)
+
+    elif user_role == 'admin':
+        with st.expander("🛡️ Guia do Administrador", expanded=True):
+            st.markdown("""
+            ### 📊 Visão Geral
+            - O **Dashboard** mostra estatísticas em tempo real de todo o sistema.
+            - Use os gráficos para entender o engajamento de alunos e empresas.
+            
+            ### 🛠️ Moderação
+            - Em **"📋 Gerenciar Vagas"**, você pode excluir qualquer vaga que viole as regras.
+            - Em **"👥 Gerenciar Usuários"**, você tem acesso à lista completa de cadastros.
+            
+            ### 💬 Suporte
+            - Verifique a aba **"💬 Suporte ao Usuário"** regularmente.
+            - Responda dúvidas de alunos e empresas diretamente pelo chat integrado.
+            """)
+
+# -----------------------------------------------------------------------------
+# 13. MAIN APPLICATION
 # -----------------------------------------------------------------------------
 def main():
     init_db()
+    inject_custom_css()
     
     # Inicialização da Sessão
     if 'logged_in' not in st.session_state:
@@ -881,13 +1102,13 @@ def main():
 
         
         if not st.session_state['logged_in']:
-            menu_option = st.radio("Navegação", ["🔐 Login", "🎓 Cadastro Aluno", "🏢 Cadastro Empresa", "🛡️ Cadastro Admin"])
+            menu_option = st.radio("Navegação", ["🔐 Login", "🎓 Cadastro Aluno", "🏢 Cadastro Empresa", "🛡️ Cadastro Admin", "❓ Como Usar"])
         else:
             st.write(f"Bem-vindo(a), {st.session_state['user_info'][1] if st.session_state['user_role'] != 'admin' else 'Administrador'}!")
             if st.session_state['user_role'] == 'student':
-                menu_option = st.radio("Painel Aluno", ["🎓 Vagas Disponíveis", "📄 Minhas Candidaturas", "👤 Meu Perfil", "💬 Chat com Suporte"])
+                menu_option = st.radio("Painel Aluno", ["🎓 Vagas Disponíveis", "📄 Minhas Candidaturas", "👤 Meu Perfil", "💬 Chat com Suporte", "❓ Como Usar"])
             elif st.session_state['user_role'] == 'company':
-                menu_option = st.radio("Painel Empresa", ["➕ Cadastrar Vaga", "📋 Gerenciar Vagas", "👥 Candidatos", "� Meu Perfil", "�� Chat com Suporte"])
+                menu_option = st.radio("Painel Empresa", ["➕ Cadastrar Vaga", "📋 Gerenciar Vagas", "👥 Candidatos", "👤 Meu Perfil", "💬 Chat com Suporte", "❓ Como Usar"])
             elif st.session_state['user_role'] == 'admin':
                 # Check for unread messages to show notification badge
                 unread_count = 0
@@ -900,7 +1121,7 @@ def main():
                 except: pass
                 
                 support_label = f"💬 Suporte ao Usuário ({unread_count})" if unread_count > 0 else "💬 Suporte ao Usuário"
-                menu_option = st.radio("Painel Admin", ["📊 Visão Geral", "📋 Gerenciar Vagas", "👥 Gerenciar Usuários", "📑 Relatórios", support_label])
+                menu_option = st.radio("Painel Admin", ["📊 Visão Geral", "📋 Gerenciar Vagas", "👥 Gerenciar Usuários", "📑 Relatórios", support_label, "❓ Como Usar"])
                 
                 # Normalize menu option back to base string for logic
                 if "Suporte ao Usuário" in menu_option:
@@ -934,6 +1155,10 @@ def main():
     if not st.session_state['logged_in'] and menu_option == "🔐 Login":
         accessible_write("🔐 Acesso ao Sistema", 2)
         
+        # Verificação de Segurança (Bloqueio)
+        if not check_login_attempts():
+            st.stop()
+        
         # Gerar CAPTCHA Matemático se não existir
         if 'captcha_num1' not in st.session_state:
             st.session_state['captcha_num1'] = random.randint(1, 10)
@@ -957,6 +1182,7 @@ def main():
                 if check_captcha(captcha_ans):
                     user = login_user(email, password, 'students')
                     if user:
+                        st.session_state['login_attempts'] = 0 # Reset attempts
                         st.session_state['logged_in'] = True
                         st.session_state['user_role'] = 'student'
                         st.session_state['user_info'] = user[0]
@@ -980,7 +1206,7 @@ def main():
                             
                         st.rerun()
                     else:
-                        st.error("Email ou senha incorretos")
+                        register_failed_login()
                 else:
                     st.error("CAPTCHA Incorreto. Tente novamente.")
                     st.session_state['captcha_num1'] = random.randint(1, 10)
@@ -996,12 +1222,13 @@ def main():
                 if check_captcha(captcha_ans):
                     user = login_user(email, password, 'companies')
                     if user:
+                        st.session_state['login_attempts'] = 0
                         st.session_state['logged_in'] = True
                         st.session_state['user_role'] = 'company'
                         st.session_state['user_info'] = user[0]
                         st.rerun()
                     else:
-                        st.error("Email ou senha incorretos")
+                        register_failed_login()
                 else:
                     st.error("CAPTCHA Incorreto.")
                     st.session_state['captcha_num1'] = random.randint(1, 10)
@@ -1017,17 +1244,22 @@ def main():
                 if check_captcha(captcha_ans):
                     user = login_user(username, password, 'admins', email_col='username')
                     if user:
+                        st.session_state['login_attempts'] = 0
                         st.session_state['logged_in'] = True
                         st.session_state['user_role'] = 'admin'
                         st.session_state['user_info'] = user[0]
                         st.rerun()
                     else:
-                        st.error("Credenciais inválidas")
+                        register_failed_login()
                 else:
                     st.error("CAPTCHA Incorreto.")
                     st.session_state['captcha_num1'] = random.randint(1, 10)
                     st.session_state['captcha_num2'] = random.randint(1, 10)
                     st.rerun()
+
+    # X. HELP SECTION (Generic Handler for all roles)
+    if menu_option == "❓ Como Usar":
+        show_help_guide(st.session_state.get('user_role'))
 
     # 2. CADASTRO ALUNO
     elif not st.session_state['logged_in'] and menu_option == "🎓 Cadastro Aluno":
@@ -1586,7 +1818,14 @@ def main():
                     st.subheader("Vagas por Tipo")
                     df_jobs_type = stats.get('jobs_by_type', pd.DataFrame())
                     if not df_jobs_type.empty:
-                        fig1 = px.pie(df_jobs_type, values='count', names='job_type', title='Distribuição de Vagas')
+                        fig1 = px.pie(df_jobs_type, values='count', names='job_type', 
+                                     title='Distribuição de Vagas', 
+                                     hole=0.4, # Donut chart looks more modern
+                                     color_discrete_sequence=px.colors.sequential.RdBu)
+                        fig1.update_traces(textposition='inside', textinfo='percent+label')
+                        fig1.update_layout(showlegend=False, 
+                                          paper_bgcolor="rgba(0,0,0,0)",
+                                          plot_bgcolor="rgba(0,0,0,0)")
                         st.plotly_chart(fig1, use_container_width=True)
                     else:
                         st.info("Sem dados de vagas.")
@@ -1595,7 +1834,13 @@ def main():
                     st.subheader("Candidaturas por Status")
                     df_apps_status = stats.get('apps_by_status', pd.DataFrame())
                     if not df_apps_status.empty:
-                         fig2 = px.bar(df_apps_status, x='status', y='count', title='Status das Candidaturas', color='status')
+                         fig2 = px.bar(df_apps_status, x='status', y='count', 
+                                      title='Status das Candidaturas', 
+                                      color='status',
+                                      color_discrete_sequence=px.colors.qualitative.Pastel)
+                         fig2.update_layout(xaxis_title="Status", yaxis_title="Quantidade",
+                                           paper_bgcolor="rgba(0,0,0,0)",
+                                           plot_bgcolor="rgba(0,0,0,0)")
                          st.plotly_chart(fig2, use_container_width=True)
                     else:
                         st.info("Sem dados de candidaturas.")
@@ -1699,5 +1944,19 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        st.error("Ocorreu um erro inesperado na aplicação.")
-        st.error(f"Detalhes do erro: {e}")
+        # Sistema de Auto-Recuperação de Erros Críticos
+        st.error("🚨 Ocorreu um erro inesperado. O sistema de auto-recuperação registrou o problema.")
+        
+        # Log do erro para análise
+        with open("crash_log.txt", "a") as f:
+            f.write(f"{datetime.now()} - {str(e)}\n")
+            
+        st.error(f"Detalhes técnicos: {e}")
+        
+        col_r1, col_r2 = st.columns(2)
+        with col_r1:
+            if st.button("🔄 Tentar Recuperar e Recarregar"):
+                st.session_state.clear() # Limpa estado que pode ter causado erro
+                st.rerun()
+        with col_r2:
+            st.info("Se o erro persistir, contate o suporte.")

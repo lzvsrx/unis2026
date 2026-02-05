@@ -1,8 +1,8 @@
-streamlit==1.53.0
+gTTS==2.5.1
 pandas==2.3.3
 Pillow==12.1.0
-gTTS==2.5.1
+plotly==5.18.0
 qrcode==8.0
 reportlab==4.1.0
+streamlit==1.53.0
 watchdog
-plotly==5.18.0
